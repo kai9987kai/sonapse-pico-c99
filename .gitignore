@@ -1,0 +1,8 @@
+*.o
+pico_cli
+pico_cli_stripped
+libpico.a
+libpico.so
+libpico.dylib
+pico.dll
+fixtures/pico1_ref_trace.bin

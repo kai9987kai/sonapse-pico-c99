@@ -1,0 +1,76 @@
+image: gcc:13
+
+stages:
+  - test
+
+build_and_test:
+  stage: test
+  script:
+    - make clean && make all size PORTABLE=1
+    - make test PORTABLE=1
+    - make clean && make all size
+    - make test
+
+sanitizers:
+  stage: test
+  script:
+    - make sanitize
+
+clang_build:
+  stage: test
+  script:
+    - apt-get update -qq && apt-get install -y -qq clang
+    - make clean && make test CC=clang PORTABLE=1
+
+build_32bit:
+  stage: test
+  script:
+    - apt-get update -qq && apt-get install -y -qq gcc-multilib
+    - make clean && make test CC="/usr/bin/gcc-12 -m32 -msse2 -mfpmath=sse" PORTABLE=1
+
+shared_ffi:
+  image: python:3.12-bookworm
+  stage: test
+  script:
+    - make test-shared PORTABLE=1
+    - make all PORTABLE=1
+    - python3 scripts/test_bench.py
+
+library_and_cli_smoke:
+  stage: test
+  script:
+    - make clean && make lib all PORTABLE=1
+    - ar t libpico.a
+    - ./pico_cli --version
+    - |
+      set -eu
+      tmp=$(mktemp -d)
+      for model in fixtures/gru_quant_bias.pico fixtures/connectome_mixed.pico; do
+        for flag in "" --packed --mmap --rom; do
+          in_dim=$(./pico_cli info "$model" $flag | sed -n 's/.*in_dim=\([0-9][0-9]*\).*/\1/p')
+          test -n "$in_dim"
+          awk -v n="$in_dim" 'BEGIN { for (s = 0; s < 3; s++) { for (i = 0; i < n; i++) printf "%s%.3f", (i ? " " : ""), 0.01 * ((i + s) % 7 + 1); printf "\n" } }' > "$tmp/in.txt"
+          ./pico_cli run "$model" $flag < "$tmp/in.txt" > "$tmp/out.txt"
+          test "$(wc -l < "$tmp/out.txt")" -eq 3
+          ./pico_cli run "$model" $flag --actions-only < "$tmp/in.txt" > "$tmp/act.txt"
+          test "$(wc -l < "$tmp/act.txt")" -eq 3
+          test "$(awk 'NF != 1' "$tmp/act.txt" | wc -l)" -eq 0
+          : > "$tmp/empty.txt"
+          ./pico_cli run "$model" $flag < "$tmp/empty.txt" > "$tmp/none.txt"
+          test ! -s "$tmp/none.txt"
+          if echo not_a_number | ./pico_cli run "$model" $flag > /dev/null 2>&1; then echo "malformed input must fail"; exit 1; fi
+          if [ "$in_dim" -gt 1 ]; then
+            awk -v n="$in_dim" 'BEGIN { for (i = 0; i < n - 1; i++) printf "0.1 "; printf "\n" }' > "$tmp/trunc.txt"
+            if ./pico_cli run "$model" $flag < "$tmp/trunc.txt" > /dev/null 2>&1; then echo "truncated input must fail"; exit 1; fi
+          fi
+          sed -n 1p "$tmp/in.txt" > "$tmp/in1.txt"
+          sed -n 2,3p "$tmp/in.txt" > "$tmp/in23.txt"
+          sed -n 2,3p "$tmp/out.txt" > "$tmp/tail.txt"
+          ./pico_cli run "$model" $flag --save-state "$tmp/state.bin" < "$tmp/in1.txt" > /dev/null
+          ./pico_cli run "$model" $flag --load-state "$tmp/state.bin" < "$tmp/in23.txt" > "$tmp/resumed.txt"
+          cmp "$tmp/tail.txt" "$tmp/resumed.txt"
+          head -c 10 "$tmp/state.bin" > "$tmp/bad_state.bin"
+          if ./pico_cli run "$model" $flag --load-state "$tmp/bad_state.bin" < "$tmp/in23.txt" > /dev/null 2>&1; then echo "corrupt state must fail"; exit 1; fi
+          if ./pico_cli run "$model" $flag --load-state "$tmp/missing.bin" < "$tmp/in23.txt" > /dev/null 2>&1; then echo "missing state must fail"; exit 1; fi
+        done
+      done
