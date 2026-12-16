@@ -73,6 +73,7 @@ test: pico_cli test-embedded
 	./pico_cli verify fixtures/gru_quant_bias.pico fixtures/gru_quant_bias_trace.bin --mmap
 	./pico_cli verify fixtures/gru_quant_bias.pico fixtures/gru_quant_bias_trace.bin --rom
 	sh scripts/test_verify.sh
+	python3 scripts/test_replay.py
 	sh scripts/test_checkpoint.sh
 	sh scripts/test_plan.sh
 

@@ -6,7 +6,7 @@
  *   pico_cli info     <model.pico> [--packed | --mmap | --rom] [--compact]
  *   pico_cli plan     <model.pico> [--rom] [--sessions N] [--workers N] [--checkpoint-per-session] [--io-steps N] [--reserve BYTES] [--budget BYTES [--capacity]] [--json]
  *   pico_cli embed    <model.pico> [--rom] [--sizes-only]
- *   pico_cli verify   <model.pico> <trace.bin> [--packed | --mmap | --rom] [--compact] [--tol 1e-5] [--json]
+ *   pico_cli verify   <model.pico> <trace.bin> [--packed | --mmap | --rom] [--compact] [--tol 1e-5] [--resume-every N] [--json]
  *   pico_cli bench    <model.pico> [--packed | --mmap | --rom] [--compact] [--iters 20000] [--warmup 200] [--samples N] [--json]
  *   pico_cli selftest <model.pico>
  *   pico_cli run      <model.pico> [--packed | --mmap | --rom] [--compact] [--actions-only]
@@ -394,7 +394,7 @@ static int cmd_info(const char *path, pico_mode_t mode, int compact) {
 }
 
 static int cmd_verify(const char *model_path, const char *trace_path,
-                      pico_mode_t mode, int compact, double tol, int json) {
+                      pico_mode_t mode, int compact, double tol, int json, uint32_t resume_every) {
     pico_model_t m;
     pico_status_t st = pico_load_file(model_path, mode, 1, &m);
     if (st != PICO_OK) {
@@ -419,6 +419,12 @@ static int cmd_verify(const char *model_path, const char *trace_path,
     }
 
     int rc = 1;
+    pico_agent_t replay;
+    int replay_ready = 0;
+    uint8_t *checkpoint = NULL;
+    size_t checkpoint_size = 0;
+    float *replay_logits = NULL;
+    uint64_t round_trips = 0;
     uint8_t *sbuf = NULL;
     float *obs = NULL;
     float *logits = NULL;
@@ -446,6 +452,26 @@ static int cmd_verify(const char *model_path, const char *trace_path,
         goto done;
     }
 
+    if (resume_every) {
+        st = init_cli_agent(&replay, &m, compact);
+        if (st != PICO_OK) {
+            fprintf(stderr, "error: replay agent init failed: %s\n", pico_strerror(st));
+            goto done;
+        }
+        replay_ready = 1;
+        checkpoint_size = pico_agent_checkpoint_size(&replay);
+        if (!checkpoint_size) {
+            fprintf(stderr, "error: checkpoint size unavailable\n");
+            goto done;
+        }
+        checkpoint = (uint8_t *)malloc(checkpoint_size);
+        replay_logits = (float *)malloc((size_t)out_dim * sizeof(float));
+        if (!checkpoint || !replay_logits) {
+            fprintf(stderr, "error: could not allocate replay storage\n");
+            goto done;
+        }
+    }
+
     uint64_t total_steps = 0;
     uint64_t action_matches = 0;
     double max_abs_err = 0.0;
@@ -462,6 +488,7 @@ static int cmd_verify(const char *model_path, const char *trace_path,
         }
         uint32_t n_steps = read_u32_le(eh + 4);
         pico_agent_reset(&ag);
+        if (replay_ready) pico_agent_reset(&replay);
 
         for (uint32_t s = 0; s < n_steps; s++) {
             if (fread(sbuf, 1, step_bytes, fp) != step_bytes) {
@@ -485,6 +512,29 @@ static int cmd_verify(const char *model_path, const char *trace_path,
             }
 
             int act = pico_agent_step(&ag, obs, logits);
+            if (replay_ready) {
+                if (s && s % resume_every == 0) {
+                    st = pico_agent_export_checkpoint(&replay, checkpoint, checkpoint_size);
+                    if (st == PICO_OK) {
+                        pico_agent_reset(&replay);
+                        st = pico_agent_import_checkpoint(&replay, checkpoint, checkpoint_size);
+                    }
+                    if (st != PICO_OK) {
+                        fprintf(stderr, "error: checkpoint replay failed at episode %u step %u: %s\n",
+                                ep + 1u, s + 1u, pico_strerror(st));
+                        goto done;
+                    }
+                    round_trips++;
+                }
+                int replay_act = pico_agent_step(&replay, obs, replay_logits);
+                if (replay_act != act ||
+                    memcmp(replay_logits, logits, (size_t)out_dim * sizeof(float)) != 0) {
+                    fprintf(stderr, "mismatch: checkpoint replay at episode %u step %u\n",
+                            ep + 1u, s + 1u);
+                    rc = 2;
+                    goto done;
+                }
+            }
             int failed = (uint32_t)act != ref_act;
             if (!failed) {
                 action_matches++;
@@ -552,12 +602,17 @@ static int cmd_verify(const char *model_path, const char *trace_path,
                "\"steps\":%llu,\"action_matches\":%llu,\"failed_steps\":%llu,"
                "\"failed_logits\":%llu,\"tolerance\":%.17g,\"max_logit_err\":%.17g,"
                "\"mean_logit_err\":%.17g,\"worst_logit\":{\"episode\":%u,"
-               "\"step\":%u,\"index\":%u},\"status\":\"%s\"}\n",
+               "\"step\":%u,\"index\":%u},\"status\":\"%s\"",
                pico_mode_name(mode), compact ? "compact" : "standard", n_eps,
                (unsigned long long)total_steps, (unsigned long long)action_matches,
                (unsigned long long)failed_steps, (unsigned long long)failed_logits,
                tol, max_abs_err, mean_abs_err, worst_episode, worst_step, worst_index,
                pass ? "PASS" : "FAIL");
+        if (resume_every)
+            printf(",\"checkpoint_replay\":{\"interval\":%u,\"round_trips\":%llu,"
+                   "\"bit_matches\":%llu}", resume_every, (unsigned long long)round_trips,
+                   (unsigned long long)total_steps);
+        printf("}\n");
     } else {
         printf("mode:           %s\n", pico_mode_name(mode));
         if (compact) printf("workspace:      compact\n");
@@ -567,6 +622,9 @@ static int cmd_verify(const char *model_path, const char *trace_path,
                (unsigned long long)action_matches, (unsigned long long)total_steps, act_pct);
         printf("max_logit_err:  %.3e (tol %.1e)\n", max_abs_err, tol);
         printf("mean_logit_err: %.3e\n", mean_abs_err);
+        if (resume_every)
+            printf("replay:         %llu bit matches; %llu checkpoint round trips\n",
+                   (unsigned long long)total_steps, (unsigned long long)round_trips);
         printf("status:         %s\n", pass ? "PASS" : "FAIL");
     }
     if (fflush(stdout) != 0 || ferror(stdout)) {
@@ -576,6 +634,9 @@ static int cmd_verify(const char *model_path, const char *trace_path,
     rc = pass ? 0 : 2;
 
 done:
+    free(checkpoint);
+    free(replay_logits);
+    if (replay_ready) pico_agent_free(&replay);
     free(sbuf);
     free(obs);
     free(logits);
@@ -1777,6 +1838,7 @@ int main(int argc, char **argv) {
     const char *save_checkpoint = NULL;
 
     int verify = strcmp(cmd, "verify") == 0;
+    uint32_t resume_every = 0;
     for (int i = verify ? 4 : 3; i < argc; i++) {
         if (strcmp(argv[i], "--packed") == 0) {
             mode = PICO_MODE_PACKED;
@@ -1788,6 +1850,14 @@ int main(int argc, char **argv) {
             json = 1;
         } else if (strcmp(argv[i], "--compact") == 0) {
             compact = 1;
+        } else if (verify && strcmp(argv[i], "--resume-every") == 0) {
+            size_t value;
+            if (resume_every || ++i == argc || !parse_count(argv[i], &value) ||
+                !value || value > UINT32_MAX) {
+                fprintf(stderr, "error: --resume-every requires one positive uint32 interval\n");
+                return 1;
+            }
+            resume_every = (uint32_t)value;
         } else if (strcmp(argv[i], "--tol") == 0) {
             if (i + 1 < argc) {
                 char *end;
@@ -1849,7 +1919,7 @@ int main(int argc, char **argv) {
         return cmd_info(argv[2], mode, compact);
     } else if (verify) {
         if (argc < 4) { usage(argv[0]); return 1; }
-        return cmd_verify(argv[2], argv[3], mode, compact, tol, json);
+        return cmd_verify(argv[2], argv[3], mode, compact, tol, json, resume_every);
     } else if (bench) {
         return cmd_bench(argv[2], mode, compact, iters, warmup, samples, json);
     } else if (strcmp(cmd, "run") == 0) {

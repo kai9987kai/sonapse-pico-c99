@@ -104,6 +104,26 @@ Use `--json` for a single machine-readable report on stdout. It records the veri
 
 A completed comparison emits a report even on mismatch (exit 2). Diagnostics stay on stderr. Invalid input or a non-finite model output stops verification without a partial JSON report. Check the exit code as well as the report.
 
+### Verify checkpoint replay on a recorded trace
+
+```sh
+./pico_cli verify fixtures/gru_quant_bias.pico fixtures/gru_quant_bias_trace.bin --rom --compact --resume-every 7 --json
+```
+
+`--resume-every N` compares uninterrupted inference with a second agent that
+exports, resets, and imports a PST2 checkpoint before each subsequent block
+of N observations within an episode. Every action and the raw float bytes of
+every logit must match the uninterrupted agent, independently of the normal
+reference-logit tolerance. JSON adds `checkpoint_replay` with the interval,
+round-trip count and number of bit-matched steps. An interval at least as
+long as the longest episode yields zero round trips. A replay mismatch
+prints its location and exits 2 without a partial report.
+
+This checks agent state using the same model, runtime mode and workspace.
+It does not checkpoint the simulator, input noise, or external filters.
+Replay is opt-in; it uses a second agent and one reusable checkpoint buffer,
+and does not change inference APIs, checkpoint format or default reports.
+
 ## Minimal C99 Embedding Example
 
 ```c
