@@ -6,7 +6,7 @@
  *   pico_cli info     <model.pico> [--packed | --mmap | --rom] [--compact]
  *   pico_cli plan     <model.pico> [--rom] [--sessions N] [--workers N] [--checkpoint-per-session] [--io-steps N] [--reserve BYTES] [--budget BYTES [--capacity]] [--json]
  *   pico_cli embed    <model.pico> [--rom] [--sizes-only]
- *   pico_cli verify   <model.pico> <trace.bin> [--packed | --mmap | --rom] [--compact] [--tol 1e-5] [--resume-every N] [--json]
+ *   pico_cli verify   <model.pico> <trace.bin> [--packed | --mmap | --rom] [--compact] [--tol 1e-5] [--resume-every N [--resume-mode fp32|packed|mmap|rom]] [--json]
  *   pico_cli bench    <model.pico> [--packed | --mmap | --rom] [--compact] [--iters 20000] [--warmup 200] [--samples N] [--json]
  *   pico_cli selftest <model.pico>
  *   pico_cli run      <model.pico> [--packed | --mmap | --rom] [--compact] [--actions-only]
@@ -394,7 +394,8 @@ static int cmd_info(const char *path, pico_mode_t mode, int compact) {
 }
 
 static int cmd_verify(const char *model_path, const char *trace_path,
-                      pico_mode_t mode, int compact, double tol, int json, uint32_t resume_every) {
+                      pico_mode_t mode, int compact, double tol, int json, uint32_t resume_every,
+                      int migrate, pico_mode_t resume_mode) {
     pico_model_t m;
     pico_status_t st = pico_load_file(model_path, mode, 1, &m);
     if (st != PICO_OK) {
@@ -420,6 +421,10 @@ static int cmd_verify(const char *model_path, const char *trace_path,
 
     int rc = 1;
     pico_agent_t replay;
+    pico_model_t destination;
+    int destination_ready = 0;
+    uint64_t bit_matches = 0;
+    double migration_max_err = 0.0;
     int replay_ready = 0;
     uint8_t *checkpoint = NULL;
     size_t checkpoint_size = 0;
@@ -453,7 +458,19 @@ static int cmd_verify(const char *model_path, const char *trace_path,
     }
 
     if (resume_every) {
-        st = init_cli_agent(&replay, &m, compact);
+        if (migrate && mode != resume_mode) {
+            st = pico_load_file(model_path, resume_mode, 1, &destination);
+            if (st != PICO_OK) {
+                fprintf(stderr, "error: destination model load failed: %s\n", pico_strerror(st));
+                goto done;
+            }
+            destination_ready = 1;
+            if (memcmp(m.sha256, destination.sha256, sizeof(m.sha256)) != 0) {
+                fprintf(stderr, "error: destination model digest differs from source\n");
+                goto done;
+            }
+        }
+        st = init_cli_agent(&replay, destination_ready ? &destination : &m, compact);
         if (st != PICO_OK) {
             fprintf(stderr, "error: replay agent init failed: %s\n", pico_strerror(st));
             goto done;
@@ -511,10 +528,9 @@ static int cmd_verify(const char *model_path, const char *trace_path,
                 goto done;
             }
 
-            int act = pico_agent_step(&ag, obs, logits);
             if (replay_ready) {
                 if (s && s % resume_every == 0) {
-                    st = pico_agent_export_checkpoint(&replay, checkpoint, checkpoint_size);
+                    st = pico_agent_export_checkpoint(migrate ? &ag : &replay, checkpoint, checkpoint_size);
                     if (st == PICO_OK) {
                         pico_agent_reset(&replay);
                         st = pico_agent_import_checkpoint(&replay, checkpoint, checkpoint_size);
@@ -526,9 +542,25 @@ static int cmd_verify(const char *model_path, const char *trace_path,
                     }
                     round_trips++;
                 }
+            }
+            int act = pico_agent_step(&ag, obs, logits);
+            if (replay_ready) {
                 int replay_act = pico_agent_step(&replay, obs, replay_logits);
-                if (replay_act != act ||
-                    memcmp(replay_logits, logits, (size_t)out_dim * sizeof(float)) != 0) {
+                int exact = memcmp(replay_logits, logits, (size_t)out_dim * sizeof(float)) == 0;
+                int mismatch = replay_act != act || (!migrate && !exact);
+                if (migrate) {
+                    for (uint32_t j = 0; j < out_dim; j++) {
+                        if (!isfinite(replay_logits[j]) || !isfinite(logits[j])) {
+                            mismatch = 1;
+                            break;
+                        }
+                        double err = fabs((double)replay_logits[j] - (double)logits[j]);
+                        if (err > migration_max_err) migration_max_err = err;
+                        if (err > tol) mismatch = 1;
+                    }
+                }
+                if (exact && replay_act == act) bit_matches++;
+                if (mismatch) {
                     fprintf(stderr, "mismatch: checkpoint replay at episode %u step %u\n",
                             ep + 1u, s + 1u);
                     rc = 2;
@@ -591,6 +623,10 @@ static int cmd_verify(const char *model_path, const char *trace_path,
         fprintf(stderr, "error: trace contains no steps\n");
         goto done;
     }
+    if (migrate && !round_trips) {
+        fprintf(stderr, "error: --resume-mode requires at least one checkpoint transfer; use a shorter interval\n");
+        goto done;
+    }
     double mean_abs_err = sum_abs_err / ((double)total_steps * (double)out_dim);
     double act_pct = 100.0 * (double)action_matches / (double)total_steps;
     int pass = (action_matches == total_steps) && (max_abs_err <= tol);
@@ -608,7 +644,14 @@ static int cmd_verify(const char *model_path, const char *trace_path,
                (unsigned long long)failed_steps, (unsigned long long)failed_logits,
                tol, max_abs_err, mean_abs_err, worst_episode, worst_step, worst_index,
                pass ? "PASS" : "FAIL");
-        if (resume_every)
+        if (migrate)
+            printf(",\"checkpoint_replay\":{\"interval\":%u,\"round_trips\":%llu,"
+                   "\"bit_matches\":%llu,\"compared_steps\":%llu,\"destination_mode\":\"%s\","
+                   "\"max_logit_err\":%.17g}", resume_every, (unsigned long long)round_trips,
+                   (unsigned long long)bit_matches, (unsigned long long)total_steps,
+                   resume_mode == PICO_MODE_MMAP_STREAM ? "mmap" : pico_mode_name(resume_mode),
+                   migration_max_err);
+        else if (resume_every)
             printf(",\"checkpoint_replay\":{\"interval\":%u,\"round_trips\":%llu,"
                    "\"bit_matches\":%llu}", resume_every, (unsigned long long)round_trips,
                    (unsigned long long)total_steps);
@@ -622,7 +665,11 @@ static int cmd_verify(const char *model_path, const char *trace_path,
                (unsigned long long)action_matches, (unsigned long long)total_steps, act_pct);
         printf("max_logit_err:  %.3e (tol %.1e)\n", max_abs_err, tol);
         printf("mean_logit_err: %.3e\n", mean_abs_err);
-        if (resume_every)
+        if (migrate)
+            printf("migration:     %s -> %s; %llu transfers; %llu/%llu bit matches; max logit delta %.3e\n",
+                   pico_mode_name(mode), pico_mode_name(resume_mode), (unsigned long long)round_trips,
+                   (unsigned long long)bit_matches, (unsigned long long)total_steps, migration_max_err);
+        else if (resume_every)
             printf("replay:         %llu bit matches; %llu checkpoint round trips\n",
                    (unsigned long long)total_steps, (unsigned long long)round_trips);
         printf("status:         %s\n", pass ? "PASS" : "FAIL");
@@ -637,6 +684,7 @@ done:
     free(checkpoint);
     free(replay_logits);
     if (replay_ready) pico_agent_free(&replay);
+    if (destination_ready) pico_model_free(&destination);
     free(sbuf);
     free(obs);
     free(logits);
@@ -1788,7 +1836,7 @@ static void usage(const char *prog) {
         "  %s info     <model.pico> [--packed | --mmap | --rom] [--compact]\n"
         "  %s plan     <model.pico> [--rom] [--sessions N] [--workers N] [--checkpoint-per-session] [--io-steps N] [--reserve BYTES] [--budget BYTES [--capacity]] [--json]\n"
         "  %s embed    <model.pico> [--rom] [--sizes-only]\n"
-        "  %s verify   <model.pico> <trace.bin> [--packed | --mmap | --rom] [--compact] [--tol 1e-5] [--json]\n"
+        "  %s verify   <model.pico> <trace.bin> [--packed | --mmap | --rom] [--compact] [--tol 1e-5] [--resume-every N [--resume-mode fp32|packed|mmap|rom]] [--json]\n"
         "  %s bench    <model.pico> [--packed | --mmap | --rom] [--compact] [--iters 20000] [--warmup 200] [--samples N] [--json]\n"
         "  %s selftest <model.pico>\n",
         prog, prog, prog, prog, prog, prog);
@@ -1839,6 +1887,8 @@ int main(int argc, char **argv) {
 
     int verify = strcmp(cmd, "verify") == 0;
     uint32_t resume_every = 0;
+    int migrate = 0;
+    pico_mode_t resume_mode = PICO_MODE_FP32;
     for (int i = verify ? 4 : 3; i < argc; i++) {
         if (strcmp(argv[i], "--packed") == 0) {
             mode = PICO_MODE_PACKED;
@@ -1858,6 +1908,20 @@ int main(int argc, char **argv) {
                 return 1;
             }
             resume_every = (uint32_t)value;
+        } else if (verify && strcmp(argv[i], "--resume-mode") == 0) {
+            if (migrate || ++i == argc) {
+                fprintf(stderr, "error: --resume-mode requires exactly one destination mode\n");
+                return 1;
+            }
+            if (strcmp(argv[i], "fp32") == 0) resume_mode = PICO_MODE_FP32;
+            else if (strcmp(argv[i], "packed") == 0) resume_mode = PICO_MODE_PACKED;
+            else if (strcmp(argv[i], "mmap") == 0) resume_mode = PICO_MODE_MMAP_STREAM;
+            else if (strcmp(argv[i], "rom") == 0) resume_mode = PICO_MODE_ROM;
+            else {
+                fprintf(stderr, "error: --resume-mode must be fp32, packed, mmap or rom\n");
+                return 1;
+            }
+            migrate = 1;
         } else if (strcmp(argv[i], "--tol") == 0) {
             if (i + 1 < argc) {
                 char *end;
@@ -1919,7 +1983,12 @@ int main(int argc, char **argv) {
         return cmd_info(argv[2], mode, compact);
     } else if (verify) {
         if (argc < 4) { usage(argv[0]); return 1; }
-        return cmd_verify(argv[2], argv[3], mode, compact, tol, json, resume_every);
+        if (migrate && !resume_every) {
+            fprintf(stderr, "error: --resume-mode also requires --resume-every\n");
+            return 1;
+        }
+        return cmd_verify(argv[2], argv[3], mode, compact, tol, json, resume_every,
+                          migrate, resume_mode);
     } else if (bench) {
         return cmd_bench(argv[2], mode, compact, iters, warmup, samples, json);
     } else if (strcmp(cmd, "run") == 0) {

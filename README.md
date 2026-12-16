@@ -119,10 +119,24 @@ round-trip count and number of bit-matched steps. An interval at least as
 long as the longest episode yields zero round trips. A replay mismatch
 prints its location and exits 2 without a partial report.
 
-This checks agent state using the same model, runtime mode and workspace.
-It does not checkpoint the simulator, input noise, or external filters.
-Replay is opt-in; it uses a second agent and one reusable checkpoint buffer,
-and does not change inference APIs, checkpoint format or default reports.
+Replay is opt-in and does not change the inference API, checkpoint format or
+default reports. It checks the model's agent state, not the simulator, input
+noise or external filters.
+
+To test transfer between storage modes rather than a same-mode round trip:
+
+```sh
+./pico_cli verify fixtures/gru_quant_bias.pico fixtures/gru_quant_bias_trace.bin --compact --resume-every 7 --resume-mode rom --json
+```
+
+The source mode is selected as usual (default `fp32`). With `--resume-mode fp32|packed|mmap|rom`,
+the destination starts each episode at zero, then restores the uninterrupted source's
+PST2 state before each interval boundary. The verifier requires at least one transfer,
+identical actions, and a source-to-destination logit difference no greater than `--tol`.
+It reports the destination mode, transfer count, steps compared, exact bit matches, and
+maximum logit difference. Without `--resume-mode`, the original bit-exact replay check
+and report are unchanged. This tests the same model's agent state in one process, not
+transfer between architectures, different models, or external simulator state.
 
 ## Minimal C99 Embedding Example
 
